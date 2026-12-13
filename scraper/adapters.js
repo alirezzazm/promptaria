@@ -24,42 +24,51 @@ const titleFromPath = (p) =>
 /* ------------------------------------------------------------------ *
  * 1. CSV (act,prompt,...)
  * ------------------------------------------------------------------ */
+// Yields one row at a time and takes whole cells with slice(). The old version built every cell with
+// `cell += c`, one character at a time; on the 12.5 MB prompts.csv that made millions of tiny string pieces
+// and pushed Node past its heap limit, crashing the whole site in a loop.
+function* csvRows(text) {
+  const n = text.length;
+  let i = 0;
+  while (i < n) {
+    const row = [];
+    for (;;) {
+      let cell = '';
+      if (text[i] === '"') {
+        let j = i + 1;
+        const parts = [];
+        for (;;) {
+          const q = text.indexOf('"', j);
+          if (q < 0) { parts.push(text.slice(j)); i = n; break; }
+          if (text[q + 1] === '"') { parts.push(text.slice(j, q + 1)); j = q + 2; continue; }
+          parts.push(text.slice(j, q)); i = q + 1; break;
+        }
+        cell = parts.join('');
+      }
+      let j = i;
+      while (j < n && text[j] !== ',' && text[j] !== '\n' && text[j] !== '\r') j++;
+      if (j > i) cell += text.slice(i, j);
+      i = j;
+      row.push(cell);
+      if (text[i] === ',') { i++; continue; }
+      if (text[i] === '\r') i++;
+      if (text[i] === '\n') i++;
+      break;
+    }
+    yield row;
+  }
+}
+
 function parseCsv(text) {
-  const rows = [];
-  let row = [];
-  let cell = '';
-  let quoted = false;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (quoted) {
-      if (c === '"') {
-        if (text[i + 1] === '"') {
-          cell += '"';
-          i++;
-        } else quoted = false;
-      } else cell += c;
-    } else if (c === '"') quoted = true;
-    else if (c === ',') {
-      row.push(cell);
-      cell = '';
-    } else if (c === '\n') {
-      row.push(cell);
-      rows.push(row);
-      row = [];
-      cell = '';
-    } else if (c !== '\r') cell += c;
-  }
-  if (cell.length || row.length) {
-    row.push(cell);
-    rows.push(row);
-  }
-  return rows;
+  return [...csvRows(text)];
 }
 
 async function adapterCsv(src) {
   const text = await get(src.fetchUrl);
-  const rows = parseCsv(text);
-  const head = rows.shift().map((h) => h.trim().toLowerCase());
+  const rows = csvRows(text);
+  const first = rows.next();
+  if (first.done) return [];
+  const head = first.value.map((h) => h.trim().toLowerCase());
   const iTitle = head.indexOf(src.csv.title);
   const iBody = head.indexOf(src.csv.body);
   const iDev = head.indexOf('for_devs');
@@ -74,6 +83,7 @@ async function adapterCsv(src) {
       tags: iDev >= 0 && /true/i.test(r[iDev] || '') ? ['developers'] : [],
       sourceUrl: src.itemUrlBase || src.home_url,
     });
+    if (out.length >= (src.limit || 200)) break;   // same cap as the other adapters (prompts.csv alone has ~2,900)
   }
   return out;
 }
